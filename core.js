@@ -225,6 +225,273 @@ export function contentBounds(d, w, h, box, threshold = 16) {
   return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
 }
 
+/**
+ * The pieces of a picture: what is visible (alpha above `threshold`), in
+ * pieces whose pixels touch, corner to corner too. Returns {label: the piece
+ * of each pixel, -1 where nothing is visible; size: the pixels of each piece}.
+ */
+export function pieces(d, w, h, threshold = 16) {
+  const n = w * h, label = new Int32Array(n).fill(-1), size = [], stack = new Int32Array(n);
+  for (let s = 0; s < n; s++) {
+    if (label[s] !== -1 || d[s * 4 + 3] <= threshold) continue;
+    const k = size.length;
+    let sp = 0, count = 0;
+    label[s] = k; stack[sp++] = s;
+    while (sp) {
+      const i = stack[--sp], x = i % w, y = (i - x) / w;
+      count++;
+      const ax = x > 0 ? -1 : 0, bx = x < w - 1 ? 1 : 0, ay = y > 0 ? -1 : 0, by = y < h - 1 ? 1 : 0;
+      for (let dy = ay; dy <= by; dy++) {
+        for (let dx = ax; dx <= bx; dx++) {
+          const j = i + dy * w + dx;
+          if (label[j] === -1 && d[j * 4 + 3] > threshold) { label[j] = k; stack[sp++] = j; }
+        }
+      }
+    }
+    size.push(count);
+  }
+  return { label, size };
+}
+
+/** A box as whole pixels inside the picture: [x0, x1) by [y0, y1). */
+function pixelRect(b, w, h) {
+  const x0 = Math.max(0, Math.min(w, Math.floor(b.x))), x1 = Math.max(x0, Math.min(w, Math.ceil(b.x + b.w)));
+  const y0 = Math.max(0, Math.min(h, Math.floor(b.y))), y1 = Math.max(y0, Math.min(h, Math.ceil(b.y + b.h)));
+  return { x0, y0, x1, y1, area: (x1 - x0) * (y1 - y0) };
+}
+
+/**
+ * Which part each pixel belongs to, when the parts are boxes that may
+ * overlap. Returns an Int16Array: the index of the box, or -1; when any
+ * boxes overlap, transparent pixels are left at -1. A pixel only belongs to
+ * a box it lies in; where boxes do not overlap, that is all there is to it.
+ * Where they do:
+ * - A piece (see `pieces`) that lies wholly within one box goes to it: an
+ *   arm of one view that reaches into the box of another stays with its view.
+ * - One that lies wholly within several goes to the innermost, if they lie
+ *   one inside the other; else to one of them that has nothing else, and
+ *   else to the one whose pixels are nearest.
+ * - One that lies wholly within none (two views that touch, or a box drawn
+ *   across a figure) is divided: a pixel in more than one box goes to the
+ *   innermost, or else to the box that is nearest through the piece.
+ * - What is faint (alpha up to `threshold`) goes with the part nearest to
+ *   it, if one is a few pixels away.
+ * - A box that would get nothing visible takes all that lies inside it.
+ * `claim` is the work by hand, a byte a pixel: 1 + the index of a box, which
+ * then gets that pixel, if it lies in it. `parts` is what `pieces` gives for
+ * this picture, or a function that gives it (only called if boxes overlap).
+ */
+export function owners(d, w, h, boxes, { claim = null, parts = null, threshold = 16 } = {}) {
+  const n = w * h, owner = new Int16Array(n).fill(-1), R = boxes.map(b => pixelRect(b, w, h)), nb = R.length;
+  const meets = (a, b) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+  let overlap = false;
+  for (let a = 0; a < nb && !overlap; a++) for (let b = a + 1; b < nb && !overlap; b++) overlap = meets(R[a], R[b]);
+  if (!overlap) {
+    R.forEach((r, b) => { for (let y = r.y0; y < r.y1; y++) owner.fill(b, y * w + r.x0, y * w + r.x1); });
+    return owner;
+  }
+  const { label, size } = typeof parts === 'function' ? parts() : parts || pieces(d, w, h, threshold);
+  const within = (a, b) => a.x0 >= b.x0 && a.y0 >= b.y0 && a.x1 <= b.x1 && a.y1 <= b.y1;
+  // The box of a set that lies inside all the others, or -1.
+  const innermost = set => set.find(a => set.every(b => within(R[a], R[b]))) ?? -1;
+  const smallest = set => set.reduce((a, b) => (R[b].area < R[a].area ? b : a));
+  const boxesAt = (x, y) => {
+    const out = [];
+    for (let b = 0; b < nb; b++) { const r = R[b]; if (x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) out.push(b); }
+    return out;
+  };
+  // Whether box b owns a visible pixel.
+  const hasOwn = b => {
+    const r = R[b];
+    for (let y = r.y0; y < r.y1; y++) for (let i = y * w + r.x0, e = y * w + r.x1; i < e; i++) if (owner[i] === b && label[i] >= 0) return true;
+    return false;
+  };
+
+  // Which boxes hold which pieces wholly.
+  const np = size.length, count = new Int32Array(np), holders = new Map(), touched = new Uint8Array(np);
+  const seesSomething = new Uint8Array(nb);
+  for (let b = 0; b < nb; b++) {
+    const r = R[b], list = [];
+    for (let y = r.y0; y < r.y1; y++) {
+      for (let i = y * w + r.x0, e = y * w + r.x1; i < e; i++) { const p = label[i]; if (p >= 0 && count[p]++ === 0) list.push(p); }
+    }
+    for (const p of list) {
+      touched[p] = 1;
+      if (count[p] === size[p]) { if (!holders.has(p)) holders.set(p, []); holders.get(p).push(b); }
+      count[p] = 0;
+    }
+    seesSomething[b] = list.length > 0 ? 1 : 0;
+  }
+  const SHARED = -2, OPEN = -3;
+  const fate = new Int32Array(np).fill(-1);
+  for (let p = 0; p < np; p++) {
+    if (!touched[p]) continue;
+    const hs = holders.get(p);
+    fate[p] = !hs ? SHARED : hs.length === 1 ? hs[0] : innermost(hs) >= 0 ? innermost(hs) : OPEN;
+  }
+
+  // Each pixel in a box: decided (1), or waiting to be reached through its
+  // piece (2), or from the nearest part (3); or transparent (4), nobody's.
+  const state = new Uint8Array(n), open = new Map(), through = [];
+  let waiting = 0;
+  for (const r of R) {
+    for (let y = r.y0; y < r.y1; y++) {
+      for (let x = r.x0, i = y * w + x; x < r.x1; x++, i++) {
+        if (state[i]) continue;
+        const p = label[i], f = p >= 0 ? fate[p] : -1;
+        if (f >= 0) { owner[i] = f; state[i] = 1; continue; }
+        if (f === OPEN) {
+          if (!open.has(p)) open.set(p, []);
+          open.get(p).push(i);
+          state[i] = 3; waiting++;
+          continue;
+        }
+        if (p < 0 && !d[i * 4 + 3]) { state[i] = 4; continue; }
+        let only = -1, many = false;
+        for (let b = 0; b < nb && !many; b++) {
+          const q = R[b];
+          if (x >= q.x0 && x < q.x1 && y >= q.y0 && y < q.y1) { if (only < 0) only = b; else many = true; }
+        }
+        if (!many) { owner[i] = only; state[i] = 1; continue; }
+        const inner = f === SHARED ? innermost(boxesAt(x, y)) : -1;
+        if (inner >= 0) { owner[i] = inner; state[i] = 1; continue; }
+        state[i] = f === SHARED ? 2 : 3;
+        if (f === SHARED) through.push(i);
+        waiting++;
+      }
+    }
+  }
+  const queue = new Int32Array(n);
+  if (through.length) {
+    // Grow through the shared pieces, from the pixels of each that are
+    // decided, corner to corner as the pieces hang together.
+    const mark = new Uint8Array(n);
+    let head = 0, tail = 0;
+    for (const i of through) {
+      const x = i % w, y = (i - x) / w, bx = Math.min(w - 1, x + 1), by = Math.min(h - 1, y + 1);
+      for (let yy = Math.max(0, y - 1); yy <= by; yy++) {
+        for (let xx = Math.max(0, x - 1), j = yy * w + xx; xx <= bx; xx++, j++) {
+          if (state[j] === 1 && label[j] >= 0 && !mark[j]) { mark[j] = 1; queue[tail++] = j; }
+        }
+      }
+    }
+    while (head < tail) {
+      const i = queue[head++], b = owner[i], r = R[b], x = i % w, y = (i - x) / w;
+      const ax = Math.max(r.x0, x - 1), bx = Math.min(r.x1 - 1, x + 1), by = Math.min(r.y1 - 1, y + 1);
+      for (let yy = Math.max(r.y0, y - 1); yy <= by; yy++) {
+        for (let xx = ax, j = yy * w + ax; xx <= bx; xx++, j++) {
+          if (state[j] === 2) { owner[j] = b; state[j] = 1; waiting--; queue[tail++] = j; }
+        }
+      }
+    }
+    for (const i of through) if (state[i] === 2) state[i] = 3;
+  }
+  if (open.size) {
+    // A piece that several boxes hold, the largest first: to one of them
+    // that has nothing yet, if there is one, else to the one whose visible
+    // pixels are nearest, sought outward from the piece within those boxes.
+    const got = R.map((_, b) => hasOwn(b)), seen = new Int32Array(n);
+    let stamp = 0;
+    const nearest = (list, hs) => {
+      const s = ++stamp;
+      let head = 0, tail = 0;
+      for (const k of list) { seen[k] = s; queue[tail++] = k; }
+      while (head < tail && tail < 400000) {
+        const i = queue[head++], x = i % w, y = (i - x) / w;
+        for (let k = 0; k < 4; k++) {
+          const xx = k === 0 ? x - 1 : k === 1 ? x + 1 : x, yy = k === 2 ? y - 1 : k === 3 ? y + 1 : y;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          const j = yy * w + xx;
+          if (seen[j] === s) continue;
+          seen[j] = s;
+          if (state[j] === 1 && label[j] >= 0 && hs.includes(owner[j])) return owner[j];
+          if (hs.some(b => xx >= R[b].x0 && xx < R[b].x1 && yy >= R[b].y0 && yy < R[b].y1)) queue[tail++] = j;
+        }
+      }
+      return smallest(hs);
+    };
+    for (const p of [...open.keys()].sort((a, b) => size[b] - size[a])) {
+      const hs = holders.get(p), list = open.get(p), bare = hs.filter(b => !got[b]);
+      const b = bare.length ? smallest(bare) : nearest(list, hs);
+      fate[p] = b; got[b] = true;
+      for (const k of list) { owner[k] = b; state[k] = 1; }
+    }
+  }
+  if (through.length || waiting) {
+    // What is faint, and what of a shared piece the growing did not reach:
+    // with the nearest decided visible pixel a few pixels away whose box it
+    // lies in; failing that, with the smallest box it lies in.
+    const near = (x, y) => {
+      // The box of the decided visible pixel at (xx, yy), if (x, y) lies in it.
+      const at = (xx, yy) => {
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) return -1;
+        const j = yy * w + xx, b = owner[j];
+        return b >= 0 && state[j] === 1 && label[j] >= 0 && x >= R[b].x0 && x < R[b].x1 && y >= R[b].y0 && y < R[b].y1 ? b : -1;
+      };
+      for (let r = 1; r <= 4; r++) {
+        for (let k = -r; k <= r; k++) {
+          let b;
+          if ((b = at(x + k, y - r)) >= 0 || (b = at(x + k, y + r)) >= 0 || (b = at(x - r, y + k)) >= 0 || (b = at(x + r, y + k)) >= 0) return b;
+        }
+      }
+      return smallest(boxesAt(x, y));
+    };
+    for (const r of R) {
+      for (let y = r.y0; y < r.y1; y++) {
+        for (let x = r.x0, i = y * w + x; x < r.x1; x++, i++) if (state[i] === 3) { owner[i] = near(x, y); state[i] = 1; }
+      }
+    }
+  }
+
+  // A box with nothing visible of its own takes what lies inside it.
+  const empty = R.map((_, b) => b).filter(b => seesSomething[b] && !hasOwn(b)).sort((a, b) => R[a].area - R[b].area || a - b);
+  if (empty.length) {
+    const taken = new Uint8Array(n);
+    for (const b of empty) {
+      const r = R[b];
+      for (let y = r.y0; y < r.y1; y++) for (let i = y * w + r.x0, e = y * w + r.x1; i < e; i++) if (!taken[i]) { owner[i] = b; taken[i] = 1; }
+    }
+  }
+
+  if (claim) {
+    R.forEach((r, b) => {
+      for (let y = r.y0; y < r.y1; y++) for (let i = y * w + r.x0, e = y * w + r.x1; i < e; i++) if (claim[i] === b + 1) owner[i] = b;
+    });
+  }
+  return owner;
+}
+
+/**
+ * The picture of part `k`: its pixels (as `owners` gives them) inside its
+ * box, all else transparent; with `trim`, cut down to what is visible of it
+ * (unless nothing is). Returns {x, y, w, h, data: RGBA of that rectangle}.
+ */
+export function cutOut(d, w, h, owner, k, box, { trim = true, threshold = 16 } = {}) {
+  const R = pixelRect(box, w, h);
+  let x0 = R.x0, y0 = R.y0, x1 = R.x1 - 1, y1 = R.y1 - 1;
+  if (trim) {
+    let ax = R.x1, ay = R.y1, bx = -1, by = -1;
+    for (let y = R.y0; y < R.y1; y++) {
+      for (let x = R.x0, i = y * w + x; x < R.x1; x++, i++) {
+        if (owner[i] !== k || d[i * 4 + 3] <= threshold) continue;
+        if (x < ax) ax = x;
+        if (x > bx) bx = x;
+        if (y < ay) ay = y;
+        by = y;
+      }
+    }
+    if (bx >= 0) { x0 = ax; y0 = ay; x1 = bx; y1 = by; }
+  }
+  const cw = Math.max(1, x1 - x0 + 1), ch = Math.max(1, y1 - y0 + 1), data = new Uint8ClampedArray(cw * ch * 4);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0, i = y * w + x, o = (y - y0) * cw * 4; x <= x1; x++, i++, o += 4) {
+      if (owner[i] !== k) continue;
+      data[o] = d[i * 4]; data[o + 1] = d[i * 4 + 1]; data[o + 2] = d[i * 4 + 2]; data[o + 3] = d[i * 4 + 3];
+    }
+  }
+  return { x: x0, y: y0, w: cw, h: ch, data };
+}
+
 /** Boxes as one reads them: rows from the top, each from the left. */
 export function readingOrder(boxes) {
   const rest = [...boxes].sort((a, b) => a.y - b.y), out = [];

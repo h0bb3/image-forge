@@ -47,8 +47,8 @@ Nothing is uploaded; the picture never leaves the page.
   lets you choose the source, mirroring and a turn of 90° or 180°. The
   choice is remembered for the next sheet.
 - **Projects.** *Save project* writes one `.imageforge` file with the
-  pictures, the parts and their views, what was erased by hand and all
-  settings. Open or drop that file later to go on where you were. (It is a
+  pictures, the parts and their views, what was erased or given to a part
+  by hand and all settings. Open or drop that file later to go on where you were. (It is a
   zip of `project.json`, the pictures and the masks.)
 - **3D.** The *3D* button stands the views up as flat pictures in space:
   *Centered* (crossing in the middle) or *Cube* (on the sides of a box). Drag to turn it.
@@ -60,10 +60,22 @@ Nothing is uploaded; the picture never leaves the page.
   and all of it that is one colour becomes transparent; click again where a
   shadow is left. *Eraser* (E) and *Restore* (Q) are brushes that paint
   transparency or the original picture; `[` and `]` change their size.
-  Ctrl+Z undoes, V goes back to selecting.
+  *Give to part* paints what belongs to the selected part (see above); Tab
+  goes to the next part while it is on. Ctrl+Z undoes, V goes back to
+  selecting.
 - **Parts.** Drag in the picture to mark a part by hand, drag a box or its
   handles to adjust it, Delete removes it, Tab goes to the next. *Join
   pieces closer than* decides when loose pieces count as one part.
+- **Views that overlap.** Boxes may overlap, and each part takes only its
+  own pixels, not everything in its box. A piece that lies wholly within one
+  box goes with it, so the arm of one view that reaches into the box of
+  another stays with its view; a box inside another box keeps what is in
+  it; a loose bit in two boxes goes with the nearer view; where two views
+  touch, what lies in both boxes goes to the one it is nearer through the
+  shape. In the box of the selected part, what belongs to other parts is
+  shown faded, and a click there selects the part whose pixel it is.
+  *Give to part* is a brush for where that is not right: what it paints in
+  the box of the selected part becomes that part's.
 - **Several pictures.** Views can come from different pictures: open more
   than one and switch between them below the picture.
 - **Export.** Each view is trimmed to its content, padded and centred. With

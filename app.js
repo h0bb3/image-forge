@@ -1,8 +1,8 @@
 // Image Forge: the page. The image work itself is in core.js.
 import { viewer } from './view3d.js';
 import {
-  LABELS, alphaShare, borderColor, removeBackground, contentBounds, detectParts, layoutViews, zip,
-  floodMask, paintMask, unzip, applyMatte, quads, glb,
+  LABELS, alphaShare, borderColor, removeBackground, detectParts, layoutViews, zip,
+  floodMask, paintMask, unzip, applyMatte, quads, glb, pieces, owners, cutOut,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -32,7 +32,8 @@ const sheets = [];
 let current = null;      // the sheet shown
 let selected = null;     // the selected box (of the current sheet)
 let picking = false;     // the next click takes the background colour
-let tool = 'select';     // select | wand (erase an area) | erase | restore (brushes)
+let tool = 'select';     // select | wand (erase an area) | erase | restore | give (brushes)
+const BRUSHES = ['erase', 'restore', 'give'];
 let hover = null;        // where the pointer is over the picture, for the brush
 // Where the bar of views sits at the selected part: above or below it, and
 // at which x (null: its middle). A click on a part puts it by the pointer.
@@ -82,6 +83,10 @@ async function makeSheet(blob, name) {
     auto: true, color: borderColor(src, w, h),
     boxes: [], found: true,       // found: the boxes are as detected, nobody has touched them
     mask: null, undo: [],         // the work by hand: 1 erased, 2 kept (see core.js)
+    // Pixels given to a part by hand: 1 + an index into `claimants`, the ids
+    // of the boxes they were given to (a box removed leaves its id there).
+    claim: null, claimants: [], claimVersion: 0,
+    version: 0, parts: null, own: null,   // `out` as it is, its pieces, whose pixel is whose
     method: opt.method, matte: null, busy: false,   // the model's matte, once it has run
     view: null,
   };
@@ -148,8 +153,15 @@ async function saveProject() {
       matte = `matte-${i + 1}.png`;
       files.push({ name: matte, data: await maskPng(s, s.matte, 1) });
     }
+    // What was given to parts by hand: its red is 1 + the index of the part.
+    let claim = null;
+    const given = claimsByIndex(s);
+    if (given && given.some(v => v)) {
+      claim = `claim-${i + 1}.png`;
+      files.push({ name: claim, data: await maskPng(s, given, 1) });
+    }
     list.push({
-      name: s.name, file, type: s.blob.type, mask, matte, method: s.method, on: s.on, auto: s.auto, color: s.color, found: s.found,
+      name: s.name, file, type: s.blob.type, mask, matte, claim, method: s.method, on: s.on, auto: s.auto, color: s.color, found: s.found,
       boxes: s.boxes.map(({ x, y, w, h, label }) => ({ x, y, w, h, label })),
     });
   }
@@ -178,6 +190,8 @@ async function openProject(file) {
     if (mask) sheet.mask = await readMask(mask.data, sheet.w, sheet.h);
     const matte = s.matte && entries.find(e => e.name === s.matte);
     if (matte) sheet.matte = await readMask(matte.data, sheet.w, sheet.h, 1);
+    const claim = s.claim && entries.find(e => e.name === s.claim);
+    if (claim) { sheet.claim = await readMask(claim.data, sheet.w, sheet.h, 1); sheet.claimants = sheet.boxes.map(b => b.id); }
     sheet.method = ['color', 'ai', 'both'].includes(s.method) ? s.method : 'color';
     opened.push(sheet);
   }
@@ -226,6 +240,7 @@ function process(sheet, redetect = sheet.found) {
       mask, color: opt.defringe ? sheet.color : null, choke: opt.choke,
     });
   }
+  sheet.version++;
   sheet.canvas.getContext('2d').putImageData(new ImageData(sheet.out, sheet.w, sheet.h), 0, 0);
   if (redetect) detect(sheet);
 }
@@ -235,7 +250,92 @@ function detect(sheet) {
   sheet.boxes = detectParts(sheet.out, sheet.w, sheet.h, { gap: opt.gap / 100 })
     .map(b => ({ id: nextId++, ...b, label: null }));
   sheet.found = true;
+  sheet.claim = null; sheet.claimVersion++;   // given to boxes that are gone
   if (sheet === current) selected = sheet.boxes[was] || sheet.boxes[0] || null;
+}
+
+// ------------------------------------------------------------ whose pixels
+// Boxes may overlap: each part gets only its own pixels (owners in core.js),
+// and what is given to a part by hand.
+const ownKey = s => `${s.version}|${s.claimVersion}|${s.boxes.map(b => `${b.id}:${b.x},${b.y},${b.w},${b.h}`).join(';')}`;
+
+/** For each pixel of a sheet, the index of the box it belongs to, or -1. */
+function ownersOf(sheet) {
+  const key = ownKey(sheet);
+  if (sheet.own?.key === key) return sheet.own.owner;
+  const parts = () => {
+    if (sheet.parts?.version !== sheet.version) sheet.parts = { version: sheet.version, ...pieces(sheet.out, sheet.w, sheet.h) };
+    return sheet.parts;
+  };
+  sheet.own = { key, owner: owners(sheet.out, sheet.w, sheet.h, sheet.boxes, { claim: claimsByIndex(sheet), parts }) };
+  return sheet.own.owner;
+}
+
+/** What was given to parts by hand, as 1 + the index of the box it went to (0: nothing, or a box removed); or null. */
+function claimsByIndex(sheet) {
+  if (!sheet.claim) return null;
+  const slot = new Uint8Array(256);
+  sheet.claimants.forEach((id, k) => { const b = sheet.boxes.findIndex(x => x.id === id); if (b >= 0 && b < 255) slot[k + 1] = b + 1; });
+  return sheet.claim.map(v => slot[v]);
+}
+
+/** The slot of the claims for a box, made if it has none. */
+function slotOf(sheet, box) {
+  let k = sheet.claimants.indexOf(box.id);
+  if (k >= 0) return k + 1;
+  if (sheet.claimants.length >= 255) {
+    // Full: the slots of removed boxes are freed, in the claims and in what Undo keeps.
+    const keep = sheet.claimants.filter(id => sheet.boxes.some(b => b.id === id));
+    const to = new Uint8Array(256);
+    sheet.claimants.forEach((id, j) => { to[j + 1] = keep.indexOf(id) + 1; });
+    const move = a => { for (let i = 0; i < a.length; i++) a[i] = to[a[i]]; };
+    if (sheet.claim) move(sheet.claim);
+    for (const e of sheet.undo) if (e.kind === 'claim' && e.data) move(e.data);
+    sheet.claimants = keep;
+  }
+  sheet.claimants.push(box.id);
+  return sheet.claimants.length;
+}
+
+/** The picture of a part, its own pixels only, trimmed if so set: {r, canvas}. */
+const cuts = new WeakMap();
+function cutOf(sheet, box) {
+  const owner = ownersOf(sheet), k = sheet.boxes.indexOf(box), key = `${sheet.own.key}|${k}|${opt.trim}`;
+  const had = cuts.get(box);
+  if (had?.key === key) return had;
+  const c = cutOut(sheet.out, sheet.w, sheet.h, owner, k, box, { trim: opt.trim });
+  const canvas = document.createElement('canvas');
+  canvas.width = c.w; canvas.height = c.h;
+  canvas.getContext('2d').putImageData(new ImageData(c.data, c.w, c.h), 0, 0);
+  const cut = { key, r: { x: c.x, y: c.y, w: c.w, h: c.h }, canvas };
+  cuts.set(box, cut);
+  return cut;
+}
+
+/** Over the box of a part, what in it belongs to other parts: to be shown faded. Null if nothing does. */
+let veil = null;
+function veilOf(sheet, box) {
+  const owner = ownersOf(sheet), k = sheet.boxes.indexOf(box), key = `${sheet.own.key}|${k}|${sheet.id}`;
+  if (veil?.key === key) return veil.canvas && veil;
+  const x0 = Math.max(0, Math.floor(box.x)), y0 = Math.max(0, Math.floor(box.y));
+  const x1 = Math.min(sheet.w, Math.ceil(box.x + box.w)), y1 = Math.min(sheet.h, Math.ceil(box.y + box.h));
+  const vw = Math.max(1, x1 - x0), vh = Math.max(1, y1 - y0), image = new ImageData(vw, vh), d = image.data;
+  const [r, g, b] = rgb(getComputedStyle(document.documentElement).getPropertyValue('--stage').trim());
+  let any = false;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0, i = y * sheet.w + x, o = (y - y0) * vw * 4; x < x1; x++, i++, o += 4) {
+      if (owner[i] === k || !sheet.out[i * 4 + 3]) continue;
+      d[o] = r; d[o + 1] = g; d[o + 2] = b; d[o + 3] = 205;
+      any = true;
+    }
+  }
+  veil = { key, canvas: null, x: x0, y: y0, w: vw, h: vh };
+  if (any) {
+    veil.canvas = document.createElement('canvas');
+    veil.canvas.width = vw; veil.canvas.height = vh;
+    veil.canvas.getContext('2d').putImageData(image, 0, 0);
+  }
+  return veil.canvas && veil;
 }
 
 // ------------------------------------------------------------- the AI model
@@ -280,16 +380,19 @@ function wantMatte(sheet) {
 }
 
 // ------------------------------------------------------------ work by hand
-function remember() {
-  current.undo.push(current.mask ? current.mask.slice() : null);
+/** Keeps the mask (erased and kept) or the claims (given to parts) as they are, for Undo. */
+function remember(kind = 'mask') {
+  current.undo.push({ kind, data: current[kind] ? current[kind].slice() : null });
   if (current.undo.length > 30) current.undo.shift();
-  if (!current.mask) current.mask = new Uint8Array(current.w * current.h);
+  if (!current[kind]) current[kind] = new Uint8Array(current.w * current.h);
 }
 
 function undo() {
   if (!current?.undo.length) { toast('Nothing to undo'); return; }
-  current.mask = current.undo.pop();
-  process(current);
+  const { kind, data } = current.undo.pop();
+  current[kind] = data;
+  if (kind === 'claim') current.claimVersion++;
+  else process(current);
   refresh();
 }
 
@@ -305,6 +408,7 @@ function eraseArea(q) {
 
 /** A piece of a brush stroke: into the mask, and at once onto the picture shown. */
 function stroke(from, to) {
+  if (tool === 'give') { give(from, to); return; }
   const r = opt.brush / 2, g = current.canvas.getContext('2d');
   paintMask(current.mask, current.w, current.h, from.x, from.y, to.x, to.y, r, tool === 'erase' ? 1 : 2);
   g.save();
@@ -325,6 +429,26 @@ function stroke(from, to) {
     g.drawImage(current.srcCanvas, 0, 0);
   }
   g.restore();
+}
+
+/**
+ * A piece of a stroke of Give to part: what it covers in the box of the
+ * selected part is that part's. At once into whose pixels are whose too, so
+ * that what is shown faded follows the brush.
+ */
+function give(from, to) {
+  const s = current, box = selected, k = s.boxes.indexOf(box);
+  if (k < 0) return;
+  const r = opt.brush / 2, slot = slotOf(s, box), owner = ownersOf(s);
+  paintMask(s.claim, s.w, s.h, from.x, from.y, to.x, to.y, r, slot);
+  const x0 = Math.max(0, Math.floor(box.x), Math.floor(Math.min(from.x, to.x) - r));
+  const x1 = Math.min(s.w, Math.ceil(box.x + box.w), Math.ceil(Math.max(from.x, to.x) + r + 1));
+  const y0 = Math.max(0, Math.floor(box.y), Math.floor(Math.min(from.y, to.y) - r));
+  const y1 = Math.min(s.h, Math.ceil(box.y + box.h), Math.ceil(Math.max(from.y, to.y) + r + 1));
+  for (let y = y0; y < y1; y++) for (let x = x0, i = y * s.w + x; x < x1; x++, i++) if (s.claim[i] === slot) owner[i] = k;
+  s.claimVersion++;
+  s.own.key = ownKey(s);
+  s.found = false;   // the boxes are not found afresh under what was given to them
 }
 
 function setTool(next) {
@@ -370,8 +494,8 @@ function collect() {
   const direct = {};
   for (const { sheet, box } of allBoxes()) {
     if (!box.label) continue;
-    const r = (opt.trim && contentBounds(sheet.out, sheet.w, sheet.h, box)) || { x: box.x, y: box.y, w: box.w, h: box.h };
-    direct[box.label] = { label: box.label, sheet, box, r, mirror: false, turn: 0, size: { w: r.w, h: r.h } };
+    const { r, canvas } = cutOf(sheet, box);
+    direct[box.label] = { label: box.label, sheet, box, r, src: canvas, mirror: false, turn: 0, size: { w: r.w, h: r.h } };
   }
   const items = [];
   for (const label of LABELS) {
@@ -407,7 +531,7 @@ function render(items, limit = 0) {
     g.translate((L.x + L.w / 2) * k, (L.y + L.h / 2) * k);
     g.rotate(it.turn * Math.PI / 180);
     if (it.mirror) g.scale(-1, 1);
-    g.drawImage(it.sheet.canvas, it.r.x, it.r.y, it.r.w, it.r.h, -dw / 2, -dh / 2, dw, dh);
+    g.drawImage(it.src, -dw / 2, -dh / 2, dw, dh);
     return c;
   });
 }
@@ -471,7 +595,7 @@ function cutouts() {
     g.rotate(it.turn * Math.PI / 180);
     if (it.mirror) g.scale(-1, 1);
     const dw = side ? c.height : c.width, dh = side ? c.width : c.height;
-    g.drawImage(it.sheet.canvas, it.r.x, it.r.y, it.r.w, it.r.h, -dw / 2, -dh / 2, dw, dh);
+    g.drawImage(it.src, -dw / 2, -dh / 2, dw, dh);
     return { label: it.label, size: it.size, canvas: c };
   });
 }
@@ -649,6 +773,10 @@ function paint() {
   ctx.fillRect(v.x, v.y, current.w * v.z, current.h * v.z);
   ctx.imageSmoothingEnabled = v.z < 2;
   ctx.drawImage(showOriginal ? current.srcCanvas : current.canvas, v.x, v.y, current.w * v.z, current.h * v.z);
+  // In the box of the selected part, what belongs to other parts is faded
+  // (not while a box is dragged: on a large picture that would lag).
+  const faded = selected && !showOriginal && (tool === 'select' || tool === 'give') && !(drag && drag.kind !== 'brush') && veilOf(current, selected);
+  if (faded) ctx.drawImage(faded.canvas, v.x + faded.x * v.z, v.y + faded.y * v.z, faded.w * v.z, faded.h * v.z);
 
   ctx.font = '600 11px system-ui, sans-serif';
   ctx.textBaseline = 'middle';
@@ -672,7 +800,7 @@ function paint() {
       }
     }
   }
-  if ((tool === 'erase' || tool === 'restore') && hover) {
+  if (BRUSHES.includes(tool) && hover) {
     for (const [color, width] of [['#000', 3], ['#fff', 1.5]]) {
       ctx.strokeStyle = color; ctx.lineWidth = width;
       ctx.beginPath(); ctx.arc(hover.x, hover.y, Math.max(2, opt.brush / 2 * v.z), 0, Math.PI * 2); ctx.stroke();
@@ -707,13 +835,14 @@ function refresh() {
   view.style.cursor = picking || tool === 'wand' ? 'crosshair' : tool !== 'select' ? 'none' : '';
   $('tools').style.display = current ? 'flex' : 'none';
   for (const b of document.querySelectorAll('[data-tool]')) b.classList.toggle('on', b.dataset.tool === tool);
-  $('brushSize').style.display = tool === 'erase' || tool === 'restore' ? '' : 'none';
+  $('brushSize').style.display = BRUSHES.includes(tool) ? '' : 'none';
   $('undo').disabled = !current?.undo.length;
   $('hint').textContent = {
     select: 'Drag: mark a part · Wheel: zoom · Space or middle button: pan · 0: fit',
     wand: 'Click an area to make it transparent (as far as Tolerance and Soft edge reach) · Ctrl+Z: undo',
     erase: 'Paint what is to be transparent · [ ]: size · Ctrl+Z: undo',
     restore: 'Paint what is to come back · [ ]: size · Ctrl+Z: undo',
+    give: 'Paint what belongs to the selected part, where views touch or overlap · Tab: the next part · [ ]: size · Ctrl+Z: undo',
   }[tool];
   draw();
   refreshTiles();
@@ -737,7 +866,14 @@ function hit(p) {
     return p.x >= s.x && p.x <= s.x + s.w && p.y >= s.y && p.y <= s.y + s.h;
   });
   if (!inside.length) return null;
-  // Of nested boxes the smallest is the one meant.
+  // Where boxes overlap, the part whose pixel it is; else the smallest box.
+  if (inside.length > 1) {
+    const q = toImage(p), x = Math.floor(q.x), y = Math.floor(q.y), i = y * current.w + x;
+    if (x >= 0 && y >= 0 && x < current.w && y < current.h && current.out[i * 4 + 3] > 16) {
+      const mine = current.boxes[ownersOf(current)[i]];
+      if (inside.includes(mine)) return { box: mine };
+    }
+  }
   inside.sort((a, b) => a.w * a.h - b.w * b.h);
   return { box: inside[0] };
 }
@@ -766,7 +902,8 @@ view.addEventListener('pointerdown', e => {
     return;
   } else if (tool !== 'select') {
     const q = toImage(p);
-    remember();
+    if (tool === 'give' && !selected) { toast('Select a part first: what the brush paints is given to it'); return; }
+    remember(tool === 'give' ? 'claim' : 'mask');
     drag = { kind: 'brush', p, last: q };
     stroke(q, q);
   } else {
@@ -790,7 +927,7 @@ view.addEventListener('pointermove', e => {
   if (!current) return;
   const p = local(e), v = current.view;
   hover = p;
-  if (tool === 'erase' || tool === 'restore') draw();
+  if (BRUSHES.includes(tool)) draw();
   if (!drag) {
     if (picking || tool !== 'select') return;
     const h = hit(p);
@@ -845,7 +982,7 @@ view.addEventListener('pointermove', e => {
 
 function endDrag() {
   if (!drag) return;
-  if (drag.kind === 'brush') process(current);
+  if (drag.kind === 'brush' && tool !== 'give') process(current);
   if (drag.kind === 'new' && !drag.box) selected = null;   // a click on nothing
   if (drag.kind === 'new' && drag.box && (drag.box.w < 3 || drag.box.h < 3)) removeBox(drag.box);
   drag = null;
@@ -890,7 +1027,7 @@ window.addEventListener('keydown', e => {
     draw();
     return;
   }
-  if (tool !== 'select') return;
+  if (tool !== 'select' && !(tool === 'give' && k === 'tab')) return;
   if (k === 'tab' && e.target === view) {
     e.preventDefault();
     const n = current.boxes.length;
@@ -1030,7 +1167,7 @@ async function addUrl(url) {
 const TIPS = [
   ['aside section:nth-of-type(1) h2', 'The six views a 3D tool asks for. Each can hold one part of a picture, or be taken from another view (from…). What is shown here is exactly what is exported.'],
   ['aside section:nth-of-type(2) h2', 'How the background is made transparent. It goes by colour: everything close enough to the background colour, starting from the border of the picture.'],
-  ['aside section:nth-of-type(3) h2', 'The boxes in the picture. Each separate thing that is left when the background is gone gets a box; drag in the picture to draw one yourself.'],
+  ['aside section:nth-of-type(3) h2', 'The boxes in the picture. Each separate thing that is left when the background is gone gets a box; drag in the picture to draw one yourself. Boxes may overlap: each part takes only its own pixels, and what belongs to other parts is shown faded in the box of the selected one. Where two views touch, Give to part (the brush in the tools) says which pixel is whose.'],
   ['aside section:nth-of-type(4) h2', 'What the exported pictures look like. Export images gives one PNG per view, named name_front.png and so on.'],
   ['#method', 'By colour: everything close to the background colour goes. Sharp edges on a plain sheet; leaves closed-in gaps and shadows. By AI model: a model (IS-Net) finds the figures themselves, gaps and shadows included, on any background; softer edges, about 15 seconds a picture, and a download of 180 MB the first time. Both: the colour cut, with what the model calls background taken away as well. All of it runs on this computer.'],
   ['#bgOn', 'Off: the picture is used as it is, for one that is already cut out. Erasing by hand still works.'],
@@ -1042,7 +1179,7 @@ const TIPS = [
   ['#original', 'Shows the picture as it was opened, to compare.'],
   ['[data-opt=gap]', 'Loose pieces closer to each other than this (in percent of the longer side of the picture) count as one part. Raise it if a figure falls apart into several boxes; lower it if two figures share one.'],
   ['#name', 'The start of the file names: name_front.png, name_back.png … and of the project file.'],
-  ['[data-opt=trim]', 'Cuts each view down to what is visible inside its box, so the box need not be drawn precisely.'],
+  ['[data-opt=trim]', 'Cuts each view down to what is visible of it, so the box need not be drawn precisely.'],
   ['[data-opt=padding]', 'Empty space around the figure, in percent of its longer side.'],
   ['[data-opt=square]', 'Makes every picture square, with the figure in the middle.'],
   ['[data-opt=same]', 'Gives all views the same picture size, that of the largest. The figures then keep their size relative to each other, which tools that build 3D from views expect.'],
